@@ -1,0 +1,27 @@
+ORVEX Firebase Realtime Database update
+
+Upload/replace these files in the existing GitHub repository, preserving the folder paths:
+- backend/app/config.py
+- backend/app/firebase_db.py (new)
+- backend/app/main.py
+- backend/app/models.py
+- backend/requirements.txt
+- backend/.env.example
+- frontend/app.js
+- README.md
+
+Do NOT replace frontend/config.js. This update does not include it.
+
+Optional cleanup: delete backend/app/database.py from GitHub. The updated backend no longer imports or uses SQLAlchemy/PostgreSQL.
+
+After the code commit, add these Render environment variables to the ORVEX API service:
+- FIREBASE_DATABASE_URL = the exact Realtime Database URL from Firebase Console
+- FIREBASE_SERVICE_ACCOUNT_JSON = the complete service-account JSON text (one-line JSON is acceptable)
+
+Keep the JSON private. Never put it in GitHub, frontend/config.js, or chat.
+
+Keep existing Supabase variables for Auth and Storage. RUNTIME_SHARED_SECRET and Render API settings are still separate requirements for bot execution.
+
+Firebase data is written only below /ORVEX/ (currently /ORVEX/bots/{bot_id}). Existing other bot paths are not read, changed, or deleted.
+
+Remove the old DATABASE_URL environment variable from Render only after this version is deployed and /api/health confirms Firebase connectivity. Do not delete the old database until then.
