@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import HTTPException
@@ -21,12 +21,15 @@ class SupabaseArchiveStorage:
 
     @property
     def configured(self) -> bool:
+        url = (self.settings.supabase_url or "").strip()
         return bool(
-            self.settings.supabase_url
-            and self.settings.supabase_url.startswith("https://")
+            url.startswith("https://")
             and self.settings.supabase_service_role_key
             and self.settings.supabase_storage_bucket
         )
+
+    def _base_url(self) -> str:
+        return (self.settings.supabase_url or "").strip().rstrip("/")
 
     def _headers(self) -> dict[str, str]:
         if not self.configured:
@@ -43,10 +46,14 @@ class SupabaseArchiveStorage:
         }
 
     def _bucket_url(self) -> str:
-        return (
-            f"{self.settings.supabase_url.rstrip('/')}"
-            "/storage/v1/bucket"
+        return f"{self._base_url()}/storage/v1/bucket"
+
+    def _bucket_detail_url(self) -> str:
+        bucket = quote(
+            self.settings.supabase_storage_bucket,
+            safe=""
         )
+        return f"{self._bucket_url()}/{bucket}"
 
     def _object_url(self, object_path: str) -> str:
         bucket = quote(
@@ -56,98 +63,192 @@ class SupabaseArchiveStorage:
         path = quote(object_path, safe="/")
 
         return (
-            f"{self.settings.supabase_url.rstrip('/')}"
+            f"{self._base_url()}"
             f"/storage/v1/object/{bucket}/{path}"
         )
 
     @staticmethod
     def _response_body(response: httpx.Response) -> str:
-        """Return a limited response body for diagnostics."""
         try:
             body = response.text.strip()
             return body[:800] if body else "(empty response)"
         except Exception:
             return "(response body unavailable)"
 
+    @staticmethod
+    def _response_info(response: httpx.Response) -> dict:
+        return {
+            "http_status": response.status_code,
+            "response_url": str(response.url),
+            "redirect_location": response.headers.get("location"),
+            "content_type": response.headers.get("content-type"),
+            "response_body": SupabaseArchiveStorage._response_body(
+                response
+            ),
+        }
+
     async def bucket_diagnostic(self) -> dict:
         """
-        Read-only bucket diagnostic.
-        Does not create, modify or delete anything.
+        Read-only diagnostic.
+        Checks the configured bucket and bucket-list endpoint.
+        Never creates or modifies a bucket.
         """
 
         if not self.configured:
             return {
                 "status": "not_configured",
                 "http_status": None,
-                "message": "Supabase Storage configuration is incomplete."
+                "bucket_accessible": False,
+                "message": "Supabase Storage configuration is incomplete.",
             }
 
+        base_url = self._base_url()
         bucket = self.settings.supabase_storage_bucket
-        bucket_url = (
-            f"{self._bucket_url()}/"
-            f"{quote(bucket, safe='')}"
-        )
+
+        parsed = urlsplit(base_url)
+
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            return {
+                "status": "invalid_url",
+                "http_status": None,
+                "bucket_accessible": False,
+                "message": (
+                    "SUPABASE_URL must be the project base URL, "
+                    "without an API path or query string."
+                ),
+                "configured_url": base_url[:250],
+            }
+
+        detail_url = self._bucket_detail_url()
+        list_url = self._bucket_url()
 
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                response = await client.get(
-                    bucket_url,
-                    headers=self._headers()
+            async with httpx.AsyncClient(
+                timeout=20.0,
+                follow_redirects=False,
+            ) as client:
+
+                detail = await client.get(
+                    detail_url,
+                    headers=self._headers(),
                 )
 
-            body = self._response_body(response)
+                detail_info = self._response_info(detail)
 
-            logger.warning(
-                "Supabase bucket diagnostic: "
-                "bucket=%s status=%s response=%s",
-                bucket,
-                response.status_code,
-                body
-            )
+                logger.warning(
+                    "Supabase bucket detail diagnostic: "
+                    "bucket=%s status=%s location=%s",
+                    bucket,
+                    detail.status_code,
+                    detail.headers.get("location"),
+                )
 
-            if response.status_code == 200:
+                if detail.status_code == 200:
+                    return {
+                        "status": "connected",
+                        "http_status": 200,
+                        "bucket_accessible": True,
+                        "bucket_list_status": "not_checked",
+                        "detail": detail_info,
+                    }
+
+                # A detail 404 alone does not prove the bucket is absent.
+                listing = await client.get(
+                    list_url,
+                    headers=self._headers(),
+                )
+
+                list_info = self._response_info(listing)
+
+                logger.warning(
+                    "Supabase bucket list diagnostic: "
+                    "status=%s location=%s",
+                    listing.status_code,
+                    listing.headers.get("location"),
+                )
+
+                bucket_found = None
+
+                if listing.status_code == 200:
+                    try:
+                        buckets = listing.json()
+
+                        if isinstance(buckets, list):
+                            bucket_found = any(
+                                isinstance(item, dict)
+                                and item.get("id") == bucket
+                                for item in buckets
+                            )
+                    except ValueError:
+                        bucket_found = None
+
+                if listing.status_code != 200:
+                    status = "endpoint_error"
+                    message = (
+                        "Supabase Storage bucket-list endpoint "
+                        "could not be reached successfully."
+                    )
+                elif bucket_found is True:
+                    status = "bucket_detail_error"
+                    message = (
+                        "Bucket exists in the list, but its detail "
+                        "endpoint did not return HTTP 200."
+                    )
+                elif bucket_found is False:
+                    status = "bucket_not_found"
+                    message = (
+                        "Storage endpoint is reachable, but the "
+                        "configured bucket was not found."
+                    )
+                else:
+                    status = "unexpected_response"
+                    message = (
+                        "Supabase returned an unexpected bucket-list response."
+                    )
+
                 return {
-                    "status": "connected",
-                    "http_status": 200,
-                    "bucket_accessible": True,
-                    "response_body": body
+                    "status": status,
+                    "http_status": detail.status_code,
+                    "bucket_accessible": False,
+                    "bucket_list_status": listing.status_code,
+                    "bucket_found_in_list": bucket_found,
+                    "message": message,
+                    "detail": detail_info,
+                    "bucket_list": list_info,
                 }
 
-            return {
-                "status": "http_error",
-                "http_status": response.status_code,
-                "bucket_accessible": False,
-                "response_body": body
-            }
-
         except httpx.TimeoutException as exc:
-            logger.exception(
-                "Supabase bucket diagnostic timed out."
-            )
+            logger.exception("Supabase diagnostic timed out.")
 
             return {
                 "status": "timeout",
                 "http_status": None,
+                "bucket_accessible": False,
                 "error_type": type(exc).__name__,
-                "message": str(exc)[:300]
+                "message": str(exc)[:300],
             }
 
         except httpx.RequestError as exc:
-            logger.exception(
-                "Supabase bucket diagnostic network error."
-            )
+            logger.exception("Supabase diagnostic network error.")
 
             return {
                 "status": "network_error",
                 "http_status": None,
+                "bucket_accessible": False,
                 "error_type": type(exc).__name__,
-                "message": str(exc)[:300]
+                "message": str(exc)[:300],
             }
 
     async def ensure_bucket(self) -> None:
         """
         Verify the configured bucket.
-        Create it only when the bucket list confirms it is absent.
+        Create it only when the bucket-list endpoint confirms absence.
         """
 
         bucket = self.settings.supabase_storage_bucket
@@ -155,87 +256,28 @@ class SupabaseArchiveStorage:
 
         diagnostic = await self.bucket_diagnostic()
 
-        if diagnostic["status"] == "connected":
+        if diagnostic.get("status") == "connected":
             return
 
-        if diagnostic.get("http_status") != 404:
+        # Never create a bucket when the endpoint itself is failing.
+        if diagnostic.get("status") != "bucket_not_found":
             logger.error(
                 "Supabase bucket verification failed: %s",
-                diagnostic
+                diagnostic,
             )
             raise HTTPException(
                 503,
-                "Supabase Storage bucket verification failed. "
-                "Check backend logs for diagnostics."
+                "Supabase Storage verification failed. "
+                "Check backend diagnostics."
             )
 
-        # A 404 alone is not enough to conclude the bucket is absent.
+        # The read-only diagnostic confirmed that the bucket is absent.
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                listing = await client.get(
-                    base,
-                    headers=self._headers()
-                )
+            async with httpx.AsyncClient(
+                timeout=20.0,
+                follow_redirects=False,
+            ) as client:
 
-            listing_body = self._response_body(listing)
-
-            logger.warning(
-                "Supabase bucket list diagnostic: "
-                "status=%s response=%s",
-                listing.status_code,
-                listing_body
-            )
-
-            if listing.status_code != 200:
-                raise HTTPException(
-                    503,
-                    "Could not verify the Supabase Storage bucket list."
-                )
-
-            buckets = listing.json()
-
-            if not isinstance(buckets, list):
-                raise HTTPException(
-                    503,
-                    "Supabase returned an unexpected bucket list."
-                )
-
-            bucket_exists = any(
-                isinstance(item, dict)
-                and item.get("id") == bucket
-                for item in buckets
-            )
-
-            logger.warning(
-                "Supabase bucket list result: "
-                "configured_bucket=%s found_in_list=%s",
-                bucket,
-                bucket_exists
-            )
-
-            if bucket_exists:
-                raise HTTPException(
-                    503,
-                    "Bucket appears in the bucket list, "
-                    "but its detail endpoint returned 404. "
-                    "Check backend logs."
-                )
-
-        except HTTPException:
-            raise
-
-        except (httpx.RequestError, ValueError) as exc:
-            logger.exception(
-                "Supabase bucket list verification failed."
-            )
-            raise HTTPException(
-                503,
-                "Could not verify Supabase Storage bucket existence."
-            ) from exc
-
-        # Create only after the list confirms the bucket is absent.
-        try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
                 created = await client.post(
                     base,
                     headers={
@@ -254,7 +296,7 @@ class SupabaseArchiveStorage:
                 "bucket=%s status=%s response=%s",
                 bucket,
                 created.status_code,
-                self._response_body(created)
+                self._response_body(created),
             )
 
             if created.status_code not in (200, 201, 409):
@@ -267,9 +309,7 @@ class SupabaseArchiveStorage:
             raise
 
         except httpx.RequestError as exc:
-            logger.exception(
-                "Supabase bucket creation network error."
-            )
+            logger.exception("Supabase bucket creation network error.")
             raise HTTPException(
                 503,
                 "Supabase Storage bucket creation failed."
@@ -296,7 +336,7 @@ class SupabaseArchiveStorage:
                 logger.error(
                     "Supabase upload failed: status=%s response=%s",
                     response.status_code,
-                    self._response_body(response)
+                    self._response_body(response),
                 )
                 raise HTTPException(
                     502,
@@ -324,7 +364,7 @@ class SupabaseArchiveStorage:
                 logger.error(
                     "Supabase download failed: status=%s response=%s",
                     response.status_code,
-                    self._response_body(response)
+                    self._response_body(response),
                 )
                 raise HTTPException(
                     502,
@@ -352,7 +392,7 @@ class SupabaseArchiveStorage:
                 logger.error(
                     "Supabase delete failed: status=%s response=%s",
                     response.status_code,
-                    self._response_body(response)
+                    self._response_body(response),
                 )
                 raise HTTPException(
                     502,
