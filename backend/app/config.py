@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     render_owner_id: str = ""
     render_repo: str = "https://github.com/jisan101073-star/ORVEX"
     render_branch: str = "main"
-    render_root_dir: str = "runtime"
+    render_root_dir: str = "Runtime"
     render_region: str = "singapore"
     render_plan: str = "free"
 
