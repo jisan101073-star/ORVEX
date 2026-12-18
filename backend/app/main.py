@@ -11,7 +11,16 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
@@ -63,6 +72,10 @@ ENTRYPOINTS = {"main.py", "bot.py", "app.py"}
 NAME_PATTERN = re.compile(r"^[\w .()\-]{1,48}$", re.UNICODE)
 
 
+# ============================================================
+# ZIP VALIDATION
+# ============================================================
+
 def validate_zip(data: bytes) -> None:
     """Validate an archive without extracting or executing its contents."""
     try:
@@ -91,17 +104,29 @@ def validate_zip(data: bytes) -> None:
                     or not raw_name
                     or "\x00" in raw_name
                 ):
-                    raise HTTPException(400, "ZIP contains an unsafe file path.")
+                    raise HTTPException(
+                        400,
+                        "ZIP contains an unsafe file path.",
+                    )
 
                 if len(path.parts) > 8:
-                    raise HTTPException(400, "ZIP folder nesting is too deep.")
+                    raise HTTPException(
+                        400,
+                        "ZIP folder nesting is too deep.",
+                    )
 
                 mode = (entry.external_attr >> 16) & 0o170000
 
                 if mode == 0o120000:
-                    raise HTTPException(400, "ZIP symbolic links are not allowed.")
+                    raise HTTPException(
+                        400,
+                        "ZIP symbolic links are not allowed.",
+                    )
 
-                if path.name.lower() == ".env" or path.name.lower().startswith(".env."):
+                if (
+                    path.name.lower() == ".env"
+                    or path.name.lower().startswith(".env.")
+                ):
                     raise HTTPException(
                         400,
                         "Do not include .env files. Add secrets later as environment variables.",
@@ -122,7 +147,10 @@ def validate_zip(data: bytes) -> None:
                     )
 
                 if entry.file_size > 0 and entry.compress_size == 0:
-                    raise HTTPException(400, "ZIP contains an invalid compressed file.")
+                    raise HTTPException(
+                        400,
+                        "ZIP contains an invalid compressed file.",
+                    )
 
                 if (
                     entry.file_size > 0
@@ -153,6 +181,10 @@ def validate_zip(data: bytes) -> None:
         ) from exc
 
 
+# ============================================================
+# BOT SERIALIZATION
+# ============================================================
+
 def serialize_bot(bot: BotProject) -> dict:
     created = bot.created_at
 
@@ -175,6 +207,10 @@ def serialize_bot(bot: BotProject) -> dict:
         ),
     }
 
+
+# ============================================================
+# SUPABASE STORAGE CONFIGURATION
+# ============================================================
 
 def _storage_configuration() -> dict:
     """Read normalized storage settings without exposing credentials."""
@@ -199,6 +235,10 @@ def _storage_configuration() -> dict:
         ),
     }
 
+
+# ============================================================
+# SUPABASE STORAGE CONFIGURATION DIAGNOSTICS
+# ============================================================
 
 @app.get("/api/diagnostics/storage")
 async def storage_diagnostics() -> dict:
@@ -234,15 +274,22 @@ async def storage_diagnostics() -> dict:
     }
 
 
-async def _supabase_storage_health() -> dict:
-    """Read-only check that the configured Supabase Storage bucket is accessible."""
-    config = _storage_configuration()
+# ============================================================
+# UPDATED SUPABASE STORAGE HEALTH CHECK
+# ============================================================
 
-    configured = config["configured"]
+async def _supabase_storage_health() -> dict:
+    """
+    Read-only Supabase Storage health check.
+
+    Uses archive_storage.bucket_diagnostic() to retrieve
+    detailed diagnostic information without exposing credentials.
+    """
+    config = _storage_configuration()
 
     result = {
         "status": "not_configured",
-        "configured": configured,
+        "configured": config["configured"],
         "connected": None,
         "bucket_accessible": None,
         "write_permission": "not_verified",
@@ -255,7 +302,7 @@ async def _supabase_storage_health() -> dict:
         },
     }
 
-    if not configured:
+    if not config["configured"]:
         missing = []
 
         if not config["url_present"]:
@@ -270,81 +317,111 @@ async def _supabase_storage_health() -> dict:
             missing.append("SUPABASE_STORAGE_BUCKET")
 
         result["message"] = (
-            "Storage configuration incomplete: " + ", ".join(missing)
+            "Storage configuration incomplete: "
+            + ", ".join(missing)
         )
 
         return result
 
-    bucket = quote(config["bucket"], safe="")
-    url = f"{config['url'].rstrip('/')}/storage/v1/bucket/{bucket}"
-
-    headers = {
-        "apikey": config["key"],
-        "Authorization": f"Bearer {config['key']}",
-    }
-
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(8.0, connect=5.0)
-        ) as client:
-            response = await client.get(url, headers=headers)
+        diagnostic = await archive_storage.bucket_diagnostic()
 
-        if response.status_code == 200:
+        diagnostic_status = diagnostic.get("status")
+        http_status = diagnostic.get("http_status")
+
+        response_body = diagnostic.get("response_body")
+
+        if response_body is not None:
+            response_body = str(response_body)[:800]
+
+        result["diagnostic"] = {
+            "status": diagnostic_status,
+            "http_status": http_status,
+            "response_body": response_body,
+            "error_type": diagnostic.get("error_type"),
+            "error_message": diagnostic.get("error_message"),
+        }
+
+        if diagnostic_status == "connected":
             result.update(
                 status="connected",
                 connected=True,
                 bucket_accessible=True,
                 message=(
-                    "Supabase Storage bucket was found and is accessible. "
+                    "Supabase Storage bucket endpoint responded successfully. "
                     "Upload permission was not tested."
                 ),
             )
 
-        elif response.status_code in (401, 403):
+        elif http_status in (401, 403):
             result.update(
                 status="disconnected",
                 connected=False,
                 bucket_accessible=False,
                 message=(
                     "Supabase rejected the Storage credentials "
-                    "or denied access to the bucket."
+                    "or denied access."
                 ),
             )
 
-        elif response.status_code == 404:
+        elif http_status == 404:
             result.update(
                 status="disconnected",
                 connected=False,
                 bucket_accessible=False,
-                message="The configured Supabase Storage bucket was not found.",
+                message=(
+                    "Supabase returned HTTP 404 for the configured bucket. "
+                    "The bucket name or bucket endpoint needs verification."
+                ),
             )
 
-        elif response.status_code == 429 or response.status_code >= 500:
+        elif http_status == 429 or (
+            isinstance(http_status, int) and http_status >= 500
+        ):
             result.update(
                 status="unknown",
-                message="Supabase Storage is temporarily unavailable or rate-limited.",
+                message=(
+                    "Supabase Storage is temporarily unavailable "
+                    "or rate-limited."
+                ),
+            )
+
+        elif diagnostic_status in ("timeout", "network_error"):
+            result.update(
+                status="unknown",
+                message=(
+                    "Could not complete the Supabase Storage check: "
+                    + str(
+                        diagnostic.get("error_message")
+                        or diagnostic_status
+                    )
+                ),
             )
 
         else:
             result.update(
                 status="unknown",
-                message=f"Unexpected Supabase Storage response ({response.status_code}).",
+                message=(
+                    "Unexpected Supabase Storage diagnostic response."
+                ),
             )
 
-    except httpx.TimeoutException:
+    except Exception as exc:
         result.update(
             status="unknown",
-            message="Timed out while checking Supabase Storage.",
-        )
-
-    except httpx.RequestError:
-        result.update(
-            status="unknown",
-            message="Could not reach Supabase Storage because of a network error.",
+            message="Supabase Storage health check failed.",
+            diagnostic={
+                "error_type": type(exc).__name__,
+                "error_message": str(exc)[:500],
+            },
         )
 
     return result
 
+
+# ============================================================
+# MAIN HEALTH CHECK
+# ============================================================
 
 @app.get("/api/health")
 async def health() -> dict:
@@ -357,7 +434,9 @@ async def health() -> dict:
     if not firebase_configured:
         database_connected = None
         firebase_status = "not_configured"
-        firebase_message = "Firebase credentials or database URL are missing."
+        firebase_message = (
+            "Firebase credentials or database URL are missing."
+        )
 
     else:
         try:
@@ -376,7 +455,9 @@ async def health() -> dict:
         except Exception:
             database_connected = None
             firebase_status = "unknown"
-            firebase_message = "Firebase health check could not complete."
+            firebase_message = (
+                "Firebase health check could not complete."
+            )
 
     # Live, read-only provider checks.
     render_check = await render_connection_status()
@@ -404,7 +485,9 @@ async def health() -> dict:
     else:
         # Read-only health checks do not test Render write permissions.
         runtime_ready = None
-        runtime_readiness_status = "needs_manual_write_permission_check"
+        runtime_readiness_status = (
+            "needs_manual_write_permission_check"
+        )
 
     return {
         "success": database_connected is True,
@@ -434,9 +517,16 @@ async def health() -> dict:
             "supabase_storage": storage_check,
             "render": render_check,
         },
-        "message": "Health checks completed. Review each provider's status and message.",
+        "message": (
+            "Health checks completed. "
+            "Review each provider's status and message."
+        ),
     }
 
+
+# ============================================================
+# USER INFORMATION
+# ============================================================
 
 @app.get("/api/me")
 async def me(user: dict = Depends(get_current_user)) -> dict:
@@ -445,6 +535,10 @@ async def me(user: dict = Depends(get_current_user)) -> dict:
         "email": user.get("email"),
     }
 
+
+# ============================================================
+# BOT LIST
+# ============================================================
 
 @app.get("/api/bots")
 def list_bots(user: dict = Depends(get_current_user)) -> dict:
@@ -456,7 +550,14 @@ def list_bots(user: dict = Depends(get_current_user)) -> dict:
     }
 
 
-@app.post("/api/bots/upload", status_code=status.HTTP_201_CREATED)
+# ============================================================
+# BOT UPLOAD
+# ============================================================
+
+@app.post(
+    "/api/bots/upload",
+    status_code=status.HTTP_201_CREATED,
+)
 async def upload_bot(
     name: str = Form(...),
     file: UploadFile = File(...),
@@ -471,15 +572,24 @@ async def upload_bot(
         )
 
     if not file.filename or not file.filename.lower().endswith(".zip"):
-        raise HTTPException(400, "Only ZIP archives are accepted.")
+        raise HTTPException(
+            400,
+            "Only ZIP archives are accepted.",
+        )
 
     content = await file.read(settings.max_upload_bytes + 1)
 
     if not content:
-        raise HTTPException(400, "The selected ZIP file is empty.")
+        raise HTTPException(
+            400,
+            "The selected ZIP file is empty.",
+        )
 
     if len(content) > settings.max_upload_bytes:
-        raise HTTPException(413, "ZIP file is larger than the 20 MB upload limit.")
+        raise HTTPException(
+            413,
+            "ZIP file is larger than the 20 MB upload limit.",
+        )
 
     validate_zip(content)
 
@@ -490,7 +600,9 @@ async def upload_bot(
 
     try:
         if archive_storage.configured:
-            object_path = f"owners/{user['id']}/bots/{bot_id}/source.zip"
+            object_path = (
+                f"owners/{user['id']}/bots/{bot_id}/source.zip"
+            )
 
             stored_reference = await archive_storage.upload(
                 object_path,
@@ -498,9 +610,16 @@ async def upload_bot(
             )
 
         else:
-            owner_folder.mkdir(parents=True, exist_ok=False)
+            owner_folder.mkdir(
+                parents=True,
+                exist_ok=False,
+            )
+
             archive_path.write_bytes(content)
-            stored_reference = str(archive_path.resolve())
+
+            stored_reference = str(
+                archive_path.resolve()
+            )
 
         bot = BotProject(
             id=bot_id,
@@ -515,7 +634,10 @@ async def upload_bot(
         firebase_save_bot(bot)
 
     except Exception:
-        if stored_reference and stored_reference.startswith("supabase://"):
+        if (
+            stored_reference
+            and stored_reference.startswith("supabase://")
+        ):
             try:
                 await archive_storage.delete(
                     stored_reference.removeprefix("supabase://")
@@ -554,18 +676,36 @@ async def upload_bot(
     }
 
 
+# ============================================================
+# RUNTIME REQUEST MODEL
+# ============================================================
+
 class RuntimeStartRequest(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
 
 
-def _get_owned_bot(bot_id: str, owner_id: str) -> BotProject:
+# ============================================================
+# OWNERSHIP VALIDATION
+# ============================================================
+
+def _get_owned_bot(
+    bot_id: str,
+    owner_id: str,
+) -> BotProject:
     bot = firebase_get_bot(bot_id)
 
     if bot is None or bot.owner_id != owner_id:
-        raise HTTPException(404, "Bot project not found.")
+        raise HTTPException(
+            404,
+            "Bot project not found.",
+        )
 
     return bot
 
+
+# ============================================================
+# START BOT
+# ============================================================
 
 @app.post("/api/bots/{bot_id}/start")
 async def start_bot(
@@ -608,10 +748,15 @@ async def start_bot(
                 "This bot already has a runtime service. Environment-variable editing will be added separately; do not send values again.",
             )
 
-        service = await get_bot_service(bot.runtime_service_id)
+        service = await get_bot_service(
+            bot.runtime_service_id
+        )
 
         if service.get("suspended") == "suspended":
-            await resume_bot_service(bot.runtime_service_id)
+            await resume_bot_service(
+                bot.runtime_service_id
+            )
+
             message = "Bot runtime is resuming."
 
         else:
@@ -646,6 +791,10 @@ async def start_bot(
     }
 
 
+# ============================================================
+# STOP BOT
+# ============================================================
+
 @app.post("/api/bots/{bot_id}/stop")
 async def stop_bot(
     bot_id: str,
@@ -659,7 +808,9 @@ async def stop_bot(
             "This bot has not been started yet.",
         )
 
-    await suspend_bot_service(bot.runtime_service_id)
+    await suspend_bot_service(
+        bot.runtime_service_id
+    )
 
     bot.status = "stopped"
     firebase_save_bot(bot)
@@ -670,6 +821,10 @@ async def stop_bot(
         "message": "Bot runtime service suspended.",
     }
 
+
+# ============================================================
+# RESTART BOT
+# ============================================================
 
 @app.post("/api/bots/{bot_id}/restart")
 async def restart_bot(
@@ -684,13 +839,19 @@ async def restart_bot(
             "This bot has not been started yet.",
         )
 
-    service = await get_bot_service(bot.runtime_service_id)
+    service = await get_bot_service(
+        bot.runtime_service_id
+    )
 
     if service.get("suspended") == "suspended":
-        await resume_bot_service(bot.runtime_service_id)
+        await resume_bot_service(
+            bot.runtime_service_id
+        )
 
     else:
-        await restart_bot_service(bot.runtime_service_id)
+        await restart_bot_service(
+            bot.runtime_service_id
+        )
 
     bot.status = "starting"
     firebase_save_bot(bot)
@@ -701,6 +862,10 @@ async def restart_bot(
         "message": "Bot runtime restart requested.",
     }
 
+
+# ============================================================
+# BOT LOGS
+# ============================================================
 
 @app.get("/api/bots/{bot_id}/logs")
 async def bot_logs(
@@ -716,9 +881,15 @@ async def bot_logs(
         )
 
     return {
-        "logs": await get_bot_logs(bot.runtime_service_id)
+        "logs": await get_bot_logs(
+            bot.runtime_service_id
+        )
     }
 
+
+# ============================================================
+# BOT RUNTIME STATUS
+# ============================================================
 
 @app.get("/api/bots/{bot_id}/runtime-status")
 async def bot_runtime_status(
@@ -727,13 +898,18 @@ async def bot_runtime_status(
 ) -> dict:
     bot = _get_owned_bot(bot_id, user["id"])
 
-    if not bot.runtime_service_id or not bot.runtime_service_url:
+    if (
+        not bot.runtime_service_id
+        or not bot.runtime_service_url
+    ):
         return {
             "status": "uploaded",
             "monitor_url": None,
         }
 
-    service = await get_bot_service(bot.runtime_service_id)
+    service = await get_bot_service(
+        bot.runtime_service_id
+    )
 
     if service.get("suspended") == "suspended":
         bot.status = "stopped"
@@ -744,7 +920,10 @@ async def bot_runtime_status(
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 response = await client.get(
-                    f"{bot.runtime_service_url.rstrip('/')}/__orvex/status",
+                    (
+                        f"{bot.runtime_service_url.rstrip('/')}"
+                        "/__orvex/status"
+                    ),
                     headers={
                         "Authorization": f"Bearer {token}"
                     },
@@ -752,7 +931,10 @@ async def bot_runtime_status(
 
             if response.status_code == 200:
                 runtime_data = response.json()
-                bot.status = runtime_data.get("status", "starting")
+                bot.status = runtime_data.get(
+                    "status",
+                    "starting",
+                )
 
             else:
                 bot.status = "starting"
@@ -770,7 +952,13 @@ async def bot_runtime_status(
     }
 
 
-@app.get("/api/internal/runtime/bots/{bot_id}/source")
+# ============================================================
+# INTERNAL RUNTIME SOURCE
+# ============================================================
+
+@app.get(
+    "/api/internal/runtime/bots/{bot_id}/source"
+)
 async def runtime_source(
     bot_id: str,
     x_orvex_runtime_key: str = Header(
@@ -781,13 +969,19 @@ async def runtime_source(
     bot = firebase_get_bot(bot_id)
 
     if bot is None:
-        raise HTTPException(404, "Bot source not found.")
+        raise HTTPException(
+            404,
+            "Bot source not found.",
+        )
 
     expected = bot_runtime_token(bot)
 
     if (
         not x_orvex_runtime_key
-        or not secrets.compare_digest(x_orvex_runtime_key, expected)
+        or not secrets.compare_digest(
+            x_orvex_runtime_key,
+            expected,
+        )
     ):
         raise HTTPException(
             401,
@@ -795,11 +989,19 @@ async def runtime_source(
         )
 
     if bot.archive_path.startswith("supabase://"):
-        object_path = bot.archive_path.removeprefix("supabase://")
-        content = await archive_storage.download(object_path)
+        object_path = bot.archive_path.removeprefix(
+            "supabase://"
+        )
+
+        content = await archive_storage.download(
+            object_path
+        )
 
     else:
-        stored_path = Path(bot.archive_path).resolve()
+        stored_path = Path(
+            bot.archive_path
+        ).resolve()
+
         storage_root = settings.storage_dir.resolve()
 
         if (
@@ -822,19 +1024,30 @@ async def runtime_source(
     return Response(
         content=content,
         media_type="application/zip",
-        headers={"Cache-Control": "no-store"},
+        headers={
+            "Cache-Control": "no-store"
+        },
     )
 
+
+# ============================================================
+# DELETE BOT
+# ============================================================
 
 @app.delete("/api/bots/{bot_id}")
 async def delete_bot(
     bot_id: str,
     user: dict = Depends(get_current_user),
 ) -> dict:
-    bot = _get_owned_bot(bot_id, user["id"])
+    bot = _get_owned_bot(
+        bot_id,
+        user["id"],
+    )
 
     if bot.runtime_service_id:
-        await remove_bot_service(bot.runtime_service_id)
+        await remove_bot_service(
+            bot.runtime_service_id
+        )
 
     archive_ref = bot.archive_path
 
@@ -846,7 +1059,10 @@ async def delete_bot(
         )
 
     else:
-        stored_path = Path(archive_ref).resolve()
+        stored_path = Path(
+            archive_ref
+        ).resolve()
+
         storage_root = settings.storage_dir.resolve()
 
         if (
@@ -862,5 +1078,7 @@ async def delete_bot(
 
     return {
         "success": True,
-        "message": "Bot project and its runtime service were deleted.",
+        "message": (
+            "Bot project and its runtime service were deleted."
+        ),
     }
